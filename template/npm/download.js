@@ -14,7 +14,7 @@ const TAG = (pkg["{{ name }}"] && pkg["{{ name }}"].binary) || `v${pkg.version}`
 
 const TARGETS = {
   "win32-x64": ["x86_64-pc-windows-msvc", "zip"],
-  "linux-x64": ["x86_64-unknown-linux-gnu", "tar.gz"],
+  "linux-x64": ["x86_64-unknown-linux-musl", "tar.gz"],
   "darwin-arm64": ["aarch64-apple-darwin", "tar.gz"],
 };
 
@@ -59,14 +59,11 @@ function install(done) {
       console.error(`{{ name }}: download failed: ${err.message}`);
       process.exit(1);
     }
-    const result =
-      ext === "zip"
-        ? spawnSync(
-            "powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-Command", "Expand-Archive -LiteralPath 'archive.zip' -DestinationPath . -Force"],
-            { cwd: __dirname, stdio: "inherit" },
-          )
-        : spawnSync("tar", ["-xzf", `archive.${ext}`], { cwd: __dirname, stdio: "inherit" });
+    // Windows' own tar, by its full path: the first one on the PATH may be the
+    // GNU tar of Git Bash, which reads no zip, and Expand-Archive of a Windows
+    // PowerShell started from PowerShell 7 fails and says it did not.
+    const tar = ext === "zip" ? path.join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+    const result = spawnSync(tar, ["-xf", `archive.${ext}`], { cwd: __dirname, stdio: "inherit" });
     if (result.status !== 0) {
       console.error("{{ name }}: cannot extract the archive");
       process.exit(1);
