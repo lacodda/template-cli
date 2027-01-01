@@ -1,11 +1,9 @@
 name: Publish
 
-# Started by the tag push itself, not by the release event: release.yml
-# creates the release with GITHUB_TOKEN, and such events start no other
-# workflow. workflow_dispatch publishes a tag again.
+# Started by ci.yml when it puts a release out: the tag is pushed with
+# GITHUB_TOKEN, and such a push starts no workflow by itself. By hand for a tag
+# whose packages did not make it.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
@@ -21,38 +19,28 @@ jobs:
   # that failed to build should reach no registry at all. Every job below
   # needs this one.
   release:
-    name: Wait for the release
+    name: The release is out
     runs-on: ubuntu-latest
     permissions:
-      actions: read
       contents: read
-    timeout-minutes: 90
     steps:
-      - name: Wait for release.yml on the tag's commit
+      # ci.yml starts this and puts the page out right after.
+      - name: Wait for its page
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TAG: ${{ inputs.tag }}
         run: |
-          set -euo pipefail
-          sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
-          started=$(date +%s)
-          while :; do
-            run=$(gh run list --workflow release.yml --commit "$sha" --limit 1 \
-              --json status,conclusion,url --jq '.[0] // {} | "\(.status // "none") \(.conclusion // "none") \(.url // "-")"')
-            read -r status conclusion url <<< "$run"
-            case "$status/$conclusion" in
-              completed/success) echo "release.yml put $TAG out: $url"; exit 0 ;;
-              completed/*) echo "release.yml ended '$conclusion' for $TAG: $url" >&2; exit 1 ;;
-              none/*)
-                if [ $(( $(date +%s) - started )) -gt 600 ]; then
-                  echo "release.yml has not started for $TAG in ten minutes" >&2
-                  exit 1
-                fi
-                ;;
-            esac
-            sleep 30
+          for attempt in $(seq 40); do
+            draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null || true)"
+            if [ "$draft" = false ]; then
+              echo "$TAG is out"
+              exit 0
+            fi
+            sleep 15
           done
+          echo "$TAG has no release page, or it is still a draft: ci.yml puts it out" >&2
+          exit 1
   crates-io:
     needs: release
     runs-on: ubuntu-latest
@@ -62,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       # A version is published once: a re-run - after the first publish by
       # hand, or for a tag pushed again - skips it instead of failing on it.
@@ -73,12 +61,12 @@ jobs:
           if curl -sf "https://crates.io/api/v1/crates/{{ name }}/$version" -H 'user-agent: {{ name }}-publish' > /dev/null; then
             echo "published=true" >> "$GITHUB_OUTPUT"
             echo "{{ name }} $version is on crates.io already"
+          elif ! curl -sf https://crates.io/api/v1/crates/{{ name }} -H 'user-agent: {{ name }}-publish' > /dev/null; then
+            echo "::error::crates.io has no crate {{ name }} yet, and nobody to trust for it: publish the first version by hand - cargo publish - then name this workflow as its trusted publisher"
+            exit 1
           else
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
-      # The first publish of a crate is by hand: a trusted publisher cannot be
-      # attached to a crate that does not exist yet. Set one up on crates.io
-      # after that first release, and this job takes over.
       - name: Get a crates.io token (OIDC trusted publishing)
         if: steps.check.outputs.published == 'false'
         uses: rust-lang/crates-io-auth-action@v1
@@ -99,7 +87,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ inputs.tag }}
       # npm >= 11.5.1 exchanges the OIDC token itself (trusted publishing);
       # provenance is attached automatically.
       - uses: actions/setup-node@v7
@@ -107,14 +95,58 @@ jobs:
           node-version: 24
           check-latest: true
           registry-url: https://registry.npmjs.org
-      # The first publish is by hand, as for the crate; a version npm holds
-      # already is skipped.
+      # A version npm holds already is skipped; the first one is by hand, as
+      # for the crate.
       - name: Publish
         working-directory: npm
         run: |
           version=$(node -p "require('./package.json').version")
           if npm view "{{ name }}@$version" version > /dev/null 2>&1; then
             echo "{{ name }}@$version is on npm already"
+          elif ! npm view {{ name }} version > /dev/null 2>&1; then
+            echo "::error::npm has no package {{ name }} yet: publish the first version by hand - npm publish in npm/ - then name this workflow as its trusted publisher"
+            exit 1
           else
             npm publish
           fi
+
+  # winget takes each version as a pull request to microsoft/winget-pkgs, opened
+  # from its owner's account: WINGET_TOKEN is a classic token of that account
+  # with the public_repo scope. Without it the job says so and passes. It updates
+  # a package winget-pkgs already holds: the first version goes in by hand.
+  winget:
+    needs: release
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - name: Look for WINGET_TOKEN and for the package in winget-pkgs
+        id: ready
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.WINGET_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          ID: {{ owner }}.{{ name }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice::WINGET_TOKEN is not set: this version goes to winget by hand"
+            exit 0
+          fi
+          first="${ID:0:1}"
+          at="manifests/${first,,}/${ID/.//}"
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "authorization: Bearer $GH_TOKEN" -H 'user-agent: {{ name }}-publish' \
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/$at")
+          case "$code" in
+            200) echo "yes=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "::notice::$ID is not in winget-pkgs yet: its first version goes there by hand" ;;
+            *) echo "winget-pkgs answered $code" >&2; exit 1 ;;
+          esac
+      # A third-party action that is handed the owner's token: pinned to the
+      # commit behind v2, so a moved tag cannot change what runs.
+      - if: steps.ready.outputs.yes == 'true'
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: {{ owner }}.{{ name }}
+          installers-regex: 'x86_64-pc-windows-msvc\.zip$'
+          release-tag: ${{ inputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
